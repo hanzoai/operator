@@ -2,6 +2,8 @@
 
 # operator
 
+[![Open in Hanzo](https://hanzo.app/badges/open-in-hanzo.svg)](https://hanzo.app/dev/open?repo=github.com/hanzoai/operator&ref=main&action=open) [![Edit with Hanzo](https://hanzo.app/badges/edit-with-hanzo.svg)](https://hanzo.app/dev/open?repo=github.com/hanzoai/operator&ref=main&action=edit) [![Deploy with Hanzo](https://hanzo.app/badges/deploy-with-hanzo.svg)](https://hanzo.app/dev/open?repo=github.com/hanzoai/operator&ref=main&action=deploy)
+
 **One Rust binary that runs the Hanzo platform on Kubernetes** — N CRD Kinds,
 one reconcile loop, an API group you pick at install time. Declare a
 `Service`, `Gateway`, `Datastore`, `Network`, or `Ingress` (and 20+ more) and
