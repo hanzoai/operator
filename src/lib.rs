@@ -6,6 +6,7 @@ pub mod controllers;
 pub mod core;
 pub mod crd;
 pub mod crd_types;
+pub mod helm;
 pub mod install;
 pub mod manifests;
 pub mod registry;
