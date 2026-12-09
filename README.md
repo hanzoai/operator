@@ -158,3 +158,7 @@ BSD-3-Clause (see [`LICENSE`](./LICENSE) — header in source files).
 Open source · every language · on-chain settlement. [hanzo.ai](https://hanzo.ai) · [docs.hanzo.ai](https://docs.hanzo.ai)
 
 **SDKs in every language** — [Python](https://github.com/hanzoai/python-sdk) (flagship) · [TypeScript](https://github.com/hanzo-js/sdk) · [Go](https://github.com/hanzo-go/sdk) · [Rust](https://github.com/hanzo-rs/sdk) · [C++](https://github.com/hanzo-cpp/sdk) · [Swift](https://github.com/hanzo-swift/sdk) · [Kotlin](https://github.com/hanzo-kt/sdk) · [umbrella](https://github.com/hanzoai/sdk)
+
+## Hanzo Consensus architecture
+
+Hanzo Consensus owns authoritative coordination and epochs; Kine is the Kubernetes adapter. Operator reconciles workloads and coordinates prior-writer fencing, catch-up, promotion and repair. Ingress publishes routes only after promotion. GitOps owns resource specs; Operator owns observed state and child workloads. Cloud and blockchain networks share this lifecycle without conflating infrastructure and chain consensus. See [HIP-0125](https://github.com/hanzoai/hips/blob/main/HIPs/hip-0125-consensus-plugin-placement-platform.md). This is the target integration contract, not a claim of shipped implementation.
