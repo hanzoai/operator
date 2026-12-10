@@ -25,9 +25,11 @@ use k8s_openapi::api::coordination::v1::{Lease, LeaseSpec};
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::MicroTime;
 use kube::api::{Api, Patch, PatchParams, PostParams};
 use kube::Client;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use tracing::{info, warn};
+
+use super::ha::{ReconcileGuard, HA_EPOCH_ANNOTATION};
 
 /// Default lease duration. Long enough to survive a pod restart but short
 /// enough to fail over within a minute.
@@ -119,6 +121,9 @@ pub struct LeaderConfig {
 /// Shared flag indicating whether this instance is the leader.
 pub struct LeaderElection {
     is_leader: Arc<AtomicBool>,
+    /// Monotonic HA fencing epoch (persisted on the Lease as
+    /// `ha.hanzo.ai/epoch` and derived monotonically from lease transitions).
+    fencing_epoch: Arc<AtomicU64>,
     identity: String,
     namespace: String,
     client: Client,
@@ -135,6 +140,7 @@ impl LeaderElection {
 
         LeaderElection {
             is_leader: Arc::new(AtomicBool::new(false)),
+            fencing_epoch: Arc::new(AtomicU64::new(0)),
             identity,
             namespace,
             client,
@@ -150,6 +156,27 @@ impl LeaderElection {
     /// Returns a clone of the is_leader flag for sharing with other tasks.
     pub fn leader_flag(&self) -> Arc<AtomicBool> {
         self.is_leader.clone()
+    }
+
+    /// Returns the highest monotonically verified HA fencing epoch observed.
+    pub fn fencing_epoch(&self) -> u64 {
+        self.fencing_epoch.load(Ordering::Acquire)
+    }
+
+    /// Returns a clone of the monotonic fencing epoch counter.
+    pub fn epoch_counter(&self) -> Arc<AtomicU64> {
+        self.fencing_epoch.clone()
+    }
+
+    /// Build a lease- and epoch-fenced [`ReconcileGuard`] bound to this
+    /// operator's consensus lease for declarative site/service hooks.
+    pub fn reconcile_guard(&self) -> ReconcileGuard {
+        ReconcileGuard::new(
+            self.config.lease_name.clone(),
+            self.identity.clone(),
+            self.is_leader.clone(),
+            self.fencing_epoch.clone(),
+        )
     }
 
     /// Run the leader election loop.
@@ -228,14 +255,20 @@ impl LeaderElection {
     /// its write, so this identity's read is stale and it does not hold the
     /// lease: `Foreign`, never `Held`. That rejection is what makes two
     /// contenders racing the same expired lease resolve to one winner.
-    async fn write(
+    async fn write_with_epoch(
         &self,
         leases: &Api<Lease>,
         rv: &str,
+        epoch: u64,
         spec: serde_json::Value,
     ) -> anyhow::Result<Standing> {
         let patch = serde_json::json!({
-            "metadata": { "resourceVersion": rv },
+            "metadata": {
+                "resourceVersion": rv,
+                "annotations": {
+                    HA_EPOCH_ANNOTATION: epoch.to_string(),
+                }
+            },
             "spec": spec,
         });
         match leases
@@ -246,7 +279,10 @@ impl LeaderElection {
             )
             .await
         {
-            Ok(_) => Ok(Standing::Held),
+            Ok(_) => {
+                self.fencing_epoch.fetch_max(epoch, Ordering::AcqRel);
+                Ok(Standing::Held)
+            }
             Err(kube::Error::Api(e)) if e.code == 409 => Ok(Standing::Foreign),
             Err(e) => Err(e.into()),
         }
@@ -272,6 +308,28 @@ impl LeaderElection {
                     .and_then(|s| s.lease_duration_seconds)
                     .unwrap_or(LEASE_DURATION_SECONDS);
                 let transitions = spec.and_then(|s| s.lease_transitions).unwrap_or(0);
+                let observed_epoch = existing
+                    .metadata
+                    .annotations
+                    .as_ref()
+                    .and_then(|a| a.get(HA_EPOCH_ANNOTATION))
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .unwrap_or_else(|| (transitions.max(0) as u64) + 1);
+
+                // Fail closed if the observed lease epoch regressed below our
+                // local monotonic high-water mark (stale read / split-brain).
+                let high_water = self.fencing_epoch.load(Ordering::Acquire);
+                if high_water > 0 && observed_epoch < high_water {
+                    warn!(
+                        identity = %self.identity,
+                        lease = %lease_name,
+                        observed_epoch,
+                        high_water,
+                        "Observed regressive lease epoch; failing closed"
+                    );
+                    return Ok(Standing::Foreign);
+                }
+                self.fencing_epoch.fetch_max(observed_epoch, Ordering::AcqRel);
 
                 let is_expired = match renew_time {
                     Some(t) => now.duration_since(t).as_secs() > duration as i64,
@@ -300,17 +358,20 @@ impl LeaderElection {
                     // — it patches only `renewTime`, so an unconditional write
                     // would extend the NEW holder's lease and still report
                     // success, leaving both identities believing they lead.
-                    self.write(
+                    self.write_with_epoch(
                         leases,
                         rv,
+                        observed_epoch,
                         serde_json::json!({ "renewTime": micro_time_value(now) }),
                     )
                     .await
                 } else if is_expired || is_free {
+                    let next_epoch = observed_epoch.max(high_water) + 1;
                     let standing = self
-                        .write(
+                        .write_with_epoch(
                             leases,
                             rv,
+                            next_epoch,
                             serde_json::json!({
                                 "holderIdentity": self.identity,
                                 "leaseDurationSeconds": LEASE_DURATION_SECONDS,
@@ -325,6 +386,7 @@ impl LeaderElection {
                             identity = %self.identity,
                             previous = holder.unwrap_or("<none>"),
                             lease = %lease_name,
+                            epoch = next_epoch,
                             "Took over expired leader lease"
                         );
                     }
@@ -334,10 +396,14 @@ impl LeaderElection {
                 }
             }
             Err(kube::Error::Api(err)) if err.code == 404 => {
+                let initial_epoch = self.fencing_epoch.load(Ordering::Acquire).max(0) + 1;
+                let mut annotations = std::collections::BTreeMap::new();
+                annotations.insert(HA_EPOCH_ANNOTATION.to_string(), initial_epoch.to_string());
                 let lease = Lease {
                     metadata: kube::core::ObjectMeta {
                         name: Some(lease_name.to_string()),
                         namespace: Some(self.namespace.clone()),
+                        annotations: Some(annotations),
                         ..Default::default()
                     },
                     spec: Some(LeaseSpec {
@@ -357,7 +423,8 @@ impl LeaderElection {
                 // finds a live foreign holder on its next cycle.
                 match leases.create(&PostParams::default(), &lease).await {
                     Ok(_) => {
-                        info!(identity = %self.identity, lease = %lease_name, "Created leader lease");
+                        self.fencing_epoch.fetch_max(initial_epoch, Ordering::AcqRel);
+                        info!(identity = %self.identity, lease = %lease_name, epoch = initial_epoch, "Created leader lease");
                         Ok(Standing::Held)
                     }
                     Err(kube::Error::Api(e)) if e.code == 409 => Ok(Standing::Foreign),
@@ -997,5 +1064,33 @@ mod tests {
         let b: MicroTime =
             serde_json::from_value(serde_json::json!("2026-07-26T00:56:07.5Z")).unwrap();
         assert_eq!(a.0, b.0);
+    }
+
+    #[tokio::test]
+    async fn takeover_advances_fencing_epoch_and_rejects_regressive_epoch() {
+        let f = fake::Fake::new();
+        let mut initial = expired_lease("dead-op");
+        initial["metadata"]["annotations"] = serde_json::json!({ HA_EPOCH_ANNOTATION: "10" });
+        f.put(initial);
+        let url = fake::serve(f.clone()).await;
+
+        let op = election(fake::client(&url), "operator-a");
+        let leases: Api<Lease> = Api::namespaced(op.client.clone(), &op.namespace);
+
+        // Takeover advances monotonic fencing epoch from 10 -> 11.
+        assert_eq!(
+            op.try_acquire_or_renew(&leases).await.unwrap(),
+            Standing::Held
+        );
+        assert_eq!(op.fencing_epoch(), 11);
+
+        // If a stale/partitioned read returns a regressive epoch 9, fail closed (Foreign).
+        let mut regressive = expired_lease("operator-a");
+        regressive["metadata"]["annotations"] = serde_json::json!({ HA_EPOCH_ANNOTATION: "9" });
+        f.put(regressive);
+        assert_eq!(
+            op.try_acquire_or_renew(&leases).await.unwrap(),
+            Standing::Foreign
+        );
     }
 }

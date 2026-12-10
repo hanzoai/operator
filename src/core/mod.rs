@@ -26,6 +26,7 @@
 //! | [`reconciler`] | `Action` requeue cadence + `clamp_resync`.                             |
 
 pub mod error;
+pub mod ha;
 pub mod health;
 pub mod leader;
 pub mod reconciler;
@@ -33,4 +34,5 @@ pub mod secret;
 pub mod status;
 
 pub use error::{OperatorError, Result};
+pub use ha::{EpochFence, FenceError, FencingToken, ReconcileGuard, ReconcileHook, ReconcileTarget, TargetKind};
 pub use leader::{LeaderConfig, LeaderElection};
