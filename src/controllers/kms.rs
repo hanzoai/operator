@@ -24,8 +24,16 @@
 //! labels and literal data, so where it may write cannot be the author's to say
 //! too: creating a KMSSecret is creating a Secret where the CR lives, and
 //! nowhere else.
+//!
+//! What it may read is not the author's to say either. The projector reads as
+//! one identity, whose KMS grants are the union of every namespace's reads, so
+//! a CR may name a path, env and keys only where the operator's own projection
+//! grants give them to the CR's namespace (`Projections`). The zap peer and the
+//! node the operator claims to be are the operator's too (`ZapPeer`). And one
+//! CR holds a Secret: another naming it is refused while the holder lives
+//! (`holder`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -282,11 +290,9 @@ fn route(path: &str, key: &str) -> String {
 fn validate_spec(s: &Spec) -> Result<(), String> {
     let kind = transport(s).ok_or("transport is neither iam nor zap")?;
     if kind == Transport::Zap {
-        // The peer to dial. On iam the host is the operator's own KMS_URL: a CR
-        // that named it would be aiming the operator's bearer at a host of the
-        // CR author's choosing.
-        if s.zap_addr.is_empty() || s.zap_addr.len() > MAX_ADDR {
-            return Err("zapAddr empty or too long".into());
+        // The peer is the operator's (`ZapPeer`); a CR may only restate it.
+        if s.zap_addr.len() > MAX_ADDR || s.cluster_name.len() > MAX_FIELD {
+            return Err("zapAddr or clusterName too long".into());
         }
         if s.project_slug.is_empty() || s.project_slug.len() > MAX_FIELD {
             return Err("projectSlug empty or too long".into());
@@ -516,11 +522,135 @@ async fn fetch(src: &mut dyn Source, s: &Spec) -> Result<BTreeMap<String, String
     Ok(data)
 }
 
+/// Where the operator's projection grants are mounted unless `KMS_PROJECTIONS`
+/// says otherwise.
+const PROJECTIONS: &str = "/etc/operator/kms/projections.yaml";
+
+/// What each namespace may project: `(path, env, keys)` per namespace, from the
+/// operator's own mount, never from a CR. Read on every reconcile, so an edited
+/// grant holds from the next resync. A missing or unreadable document refuses
+/// every CR.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Projections {
+    projections: Vec<Projection>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Projection {
+    namespace: String,
+    read: Vec<Read>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Read {
+    path: String,
+    env: String,
+    keys: Vec<String>,
+}
+
+/// A KMS path as cloud compares it: one leading slash, none trailing.
+fn norm(path: &str) -> String {
+    format!("/{}", path.trim_matches('/'))
+}
+
+impl Projections {
+    fn load(file: &str) -> Result<Self, String> {
+        let text =
+            std::fs::read_to_string(file).map_err(|e| format!("projection grants {file}: {e}"))?;
+        serde_yaml::from_str(&text).map_err(|e| format!("projection grants {file}: {e}"))
+    }
+
+    /// Every key the CR names must be granted to its namespace at its path and
+    /// env, exactly: no prefix, no wildcard.
+    fn allows(&self, ns: &str, s: &Spec) -> Result<(), String> {
+        let path = norm(&s.secrets_path);
+        let granted: BTreeSet<&str> = self
+            .projections
+            .iter()
+            .filter(|p| p.namespace == ns)
+            .flat_map(|p| &p.read)
+            .filter(|r| norm(&r.path) == path && r.env == s.env_slug)
+            .flat_map(|r| r.keys.iter().map(String::as_str))
+            .collect();
+        let missing: Vec<&str> = s
+            .keys
+            .iter()
+            .map(String::as_str)
+            .filter(|k| !granted.contains(k))
+            .collect();
+        if missing.is_empty() {
+            Ok(())
+        } else {
+            Err(format!(
+                "namespace {ns} is not granted {path}@{} {missing:?} in the operator's projection grants",
+                s.env_slug
+            ))
+        }
+    }
+}
+
+/// The zap peer and the node the operator claims to be, from the operator's
+/// environment (`KMS_ZAP_ADDR`, `KMS_ZAP_NODE`). The address picks which server
+/// answers and the node is the identity the server sees, so a CR may restate
+/// them and never choose them.
+#[derive(Debug, Clone)]
+struct ZapPeer {
+    addr: String,
+    node: String,
+}
+
+impl ZapPeer {
+    fn from_env() -> Option<Self> {
+        let addr = std::env::var("KMS_ZAP_ADDR").unwrap_or_default();
+        (!addr.trim().is_empty()).then(|| ZapPeer {
+            addr,
+            node: std::env::var("KMS_ZAP_NODE").unwrap_or_default(),
+        })
+    }
+
+    fn pinned(&self, s: &Spec) -> Result<(), String> {
+        if !s.zap_addr.is_empty() && s.zap_addr != self.addr {
+            return Err(format!(
+                "zapAddr {}: the operator dials its own peer, {}",
+                s.zap_addr, self.addr
+            ));
+        }
+        if !s.cluster_name.is_empty() && s.cluster_name != self.node {
+            return Err(format!(
+                "clusterName {}: the operator's zap node is its own",
+                s.cluster_name
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// The annotation naming the KMSSecret that holds a projected Secret, as
+/// `<name>/<uid>`, under the universe's own group.
+fn holder_key(group: &str) -> String {
+    format!("{group}/holder")
+}
+
+/// The KMSSecret another CR's Secret names as its holder, when it is not this
+/// CR. A Secret with no holder (written before holders were recorded) has none.
+fn holder(existing: &Secret, key: &str, cr_uid: &str) -> Option<(String, String)> {
+    let v = existing.metadata.annotations.as_ref()?.get(key)?;
+    let (name, uid) = v.rsplit_once('/')?;
+    (uid != cr_uid).then(|| (name.to_string(), uid.to_string()))
+}
+
 struct Ctx {
     client: Client,
     /// Resolved `kms.<universe>` group, for the ownerRef on projected Secrets.
     group: String,
+    /// The KMSSecret kind, to ask whether a Secret's holder still lives.
+    resource: ApiResource,
     kms: Arc<Kms>,
+    zap: Option<ZapPeer>,
+    projections: String,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -554,14 +684,23 @@ async fn reconcile(obj: Arc<DynamicObject>, ctx: Arc<Ctx>) -> Result<Action, Rec
 
     // The managed Secret lives in the CR's namespace, and only there.
     let target_ns = target(&spec, &cr_ns)?;
+    // It reads only what that namespace is granted.
+    Projections::load(&ctx.projections)?.allows(&target_ns, &spec)?;
 
     let mut src: Box<dyn Source + '_> = match kind {
         Transport::Iam => Box::new(ctx.kms.as_ref()),
-        Transport::Zap => Box::new(
-            ZapClient::connect(&spec.zap_addr, &spec.cluster_name)
-                .await
-                .map_err(|e| format!("zap connect {}: {e}", spec.zap_addr))?,
-        ),
+        Transport::Zap => {
+            let zap = ctx
+                .zap
+                .as_ref()
+                .ok_or_else(|| "transport zap: this operator has no KMS_ZAP_ADDR".to_string())?;
+            zap.pinned(&spec)?;
+            Box::new(
+                ZapClient::connect(&zap.addr, &zap.node)
+                    .await
+                    .map_err(|e| format!("zap connect {}: {e}", zap.addr))?,
+            )
+        }
     };
     let data = fetch(src.as_mut(), &spec).await?;
 
@@ -591,6 +730,22 @@ async fn reconcile(obj: Arc<DynamicObject>, ctx: Arc<Ctx>) -> Result<Action, Rec
             )
             .into());
         }
+        if let Some((other, uid)) = holder(&existing, &holder_key(&ctx.group), &cr_uid) {
+            let crs: Api<DynamicObject> =
+                Api::namespaced_with(ctx.client.clone(), &target_ns, &ctx.resource);
+            let live = crs
+                .get_opt(&other)
+                .await
+                .map_err(|e| format!("get KMSSecret {other}: {e}"))?
+                .and_then(|o| o.metadata.uid);
+            if live.as_deref() == Some(uid.as_str()) {
+                return Err(format!(
+                    "Secret {target_ns}/{} is held by KMSSecret {other}; one KMSSecret writes a Secret",
+                    spec.managed_secret_name
+                )
+                .into());
+            }
+        }
     }
 
     // Project via SSA. managed-by label + ownerRef so only we adopt it. The CR's
@@ -609,6 +764,10 @@ async fn reconcile(obj: Arc<DynamicObject>, ctx: Arc<Ctx>) -> Result<Action, Rec
             name: Some(spec.managed_secret_name.clone()),
             namespace: Some(target_ns.clone()),
             labels: Some(labels),
+            annotations: Some(BTreeMap::from([(
+                holder_key(&ctx.group),
+                format!("{name}/{cr_uid}"),
+            )])),
             owner_references: if owned(&spec) {
                 Some(vec![owner])
             } else {
@@ -665,12 +824,26 @@ pub async fn run_kms_projector(client: Client, namespace: String, enabled: bool,
     } else {
         Api::namespaced_with(client.clone(), &namespace, &ar)
     };
+    let zap = ZapPeer::from_env();
+    let projections = std::env::var("KMS_PROJECTIONS")
+        .ok()
+        .filter(|p| !p.trim().is_empty())
+        .unwrap_or_else(|| PROJECTIONS.to_string());
     info!(
         group = %group,
         kms = %kms.base,
+        zap = zap.as_ref().map(|z| z.addr.as_str()).unwrap_or("off"),
+        projections = %projections,
         "Starting KMS projector (iam and zap transports)"
     );
-    let ctx = Arc::new(Ctx { client, group, kms });
+    let ctx = Arc::new(Ctx {
+        client,
+        group,
+        resource: ar.clone(),
+        kms,
+        zap,
+        projections,
+    });
     Controller::new_with(api, Config::default(), ar)
         .run(reconcile, on_error, ctx)
         .for_each(|res| async move {
@@ -727,9 +900,6 @@ mod tests {
 
     #[test]
     fn validate_spec_rejects_empty_required_fields() {
-        let mut a = base_spec();
-        a.zap_addr = String::new();
-        assert!(validate_spec(&a).is_err());
         let mut b = base_spec();
         b.project_slug = String::new();
         assert!(validate_spec(&b).is_err());
@@ -1208,5 +1378,126 @@ mod iam_tests {
         let mut s = spec();
         s.keys = vec!["htpasswd".into(), "absent".into()];
         assert!(fetch(&mut &kms, &s).await.is_err());
+    }
+}
+
+#[cfg(test)]
+mod authority_tests {
+    use super::*;
+
+    fn spec() -> Spec {
+        Spec {
+            transport: "iam".into(),
+            env_slug: "prod".into(),
+            secrets_path: "/chat-secrets".into(),
+            keys: vec!["JWT_SECRET".into(), "MONGO_URI".into()],
+            managed_secret_name: "chat-env".into(),
+            ..Default::default()
+        }
+    }
+
+    fn grants() -> Projections {
+        serde_yaml::from_str(
+            "projections:\n\
+             - namespace: hanzo\n\
+             \x20 read:\n\
+             \x20 - {path: /chat-secrets/, env: prod, keys: [JWT_SECRET, MONGO_URI]}\n\
+             \x20 - {path: /, env: prod, keys: [CONSOLE_SECRET_KEY]}\n\
+             - namespace: tenant-a\n\
+             \x20 read:\n\
+             \x20 - {path: /tenant-a, env: prod, keys: [TOKEN]}\n",
+        )
+        .expect("parses")
+    }
+
+    /// A namespace reads exactly what it is granted: path (slashes aside), env
+    /// and every key.
+    #[test]
+    fn a_namespace_reads_what_it_is_granted() {
+        assert!(grants().allows("hanzo", &spec()).is_ok());
+        let mut root = spec();
+        root.secrets_path = "/".into();
+        root.keys = vec!["CONSOLE_SECRET_KEY".into()];
+        assert!(grants().allows("hanzo", &root).is_ok());
+    }
+
+    /// The operator's identity can read every namespace's grants. A CR in one
+    /// namespace naming another's coordinates is refused, as is one key more,
+    /// another env, or a path the grant only prefixes.
+    #[test]
+    fn a_cr_reads_nothing_its_namespace_is_not_granted() {
+        let err = grants()
+            .allows("tenant-a", &spec())
+            .expect_err("another namespace's secret");
+        assert!(
+            err.contains("tenant-a") && err.contains("/chat-secrets"),
+            "{err}"
+        );
+        let mut more = spec();
+        more.keys.push("OPENAI_API_KEY".into());
+        let err = grants().allows("hanzo", &more).expect_err("a key more");
+        assert!(
+            err.contains("OPENAI_API_KEY") && !err.contains("JWT_SECRET"),
+            "{err}"
+        );
+        let mut env = spec();
+        env.env_slug = "testnet".into();
+        assert!(grants().allows("hanzo", &env).is_err());
+        let mut deeper = spec();
+        deeper.secrets_path = "/chat-secrets/x".into();
+        assert!(grants().allows("hanzo", &deeper).is_err());
+        let mut shallower = spec();
+        shallower.secrets_path = "/".into();
+        assert!(grants().allows("hanzo", &shallower).is_err());
+    }
+
+    /// No document, or one with a field this projector does not read, refuses
+    /// every CR rather than reading as if nothing were granted or all were.
+    #[test]
+    fn grants_that_cannot_be_read_refuse() {
+        let err = Projections::load("/nonexistent/projections.yaml").expect_err("missing");
+        assert!(err.contains("projection grants"), "{err}");
+        assert!(serde_yaml::from_str::<Projections>(
+            "projections: [{namespace: hanzo, read: [], all: true}]"
+        )
+        .is_err());
+        assert!(serde_yaml::from_str::<Projections>("grants: []").is_err());
+    }
+
+    /// The zap peer and node are the operator's: a CR may restate them.
+    #[test]
+    fn a_cr_cannot_choose_the_zap_peer_or_node() {
+        let peer = ZapPeer {
+            addr: "kms.hanzo.svc:9999".into(),
+            node: "hanzo".into(),
+        };
+        let mut s = spec();
+        s.transport = "zap".into();
+        assert!(peer.pinned(&s).is_ok());
+        s.zap_addr = "kms.hanzo.svc:9999".into();
+        s.cluster_name = "hanzo".into();
+        assert!(peer.pinned(&s).is_ok());
+        s.zap_addr = "cloud.hanzo.svc:9653".into();
+        assert!(peer.pinned(&s).is_err());
+        s.zap_addr = String::new();
+        s.cluster_name = "other".into();
+        assert!(peer.pinned(&s).is_err());
+    }
+
+    /// A Secret names the KMSSecret holding it; another CR's uid is a holder,
+    /// this CR's is not, and a Secret written before holders were recorded has
+    /// none.
+    #[test]
+    fn a_secret_names_its_holder() {
+        let key = holder_key("kms.hanzo.ai");
+        assert_eq!(key, "kms.hanzo.ai/holder");
+        let mut held = Secret::default();
+        assert_eq!(holder(&held, &key, "u1"), None);
+        held.metadata.annotations = Some(BTreeMap::from([(key.clone(), "chat/u2".to_string())]));
+        assert_eq!(
+            holder(&held, &key, "u1"),
+            Some(("chat".into(), "u2".into()))
+        );
+        assert_eq!(holder(&held, &key, "u2"), None);
     }
 }

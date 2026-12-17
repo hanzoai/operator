@@ -361,8 +361,10 @@ async fn run_all_controllers(
         // KMS secret projector — opt-in (off unless KMS_PROJECTOR=true).
         // Watches this universe's kms.<group>/v1 KMSSecret family and reads
         // KMS as the operator's own IAM client (KMS_CLIENT_ID /
-        // KMS_CLIENT_SECRET / KMS_URL) for `transport: iam`; a CR naming any
-        // other transport is ignored, so the REST projector is untouched.
+        // KMS_CLIENT_SECRET / KMS_URL) for `transport: iam`, the zap peer at
+        // KMS_ZAP_ADDR as node KMS_ZAP_NODE, and only what KMS_PROJECTIONS
+        // grants each namespace; a CR naming any other transport is ignored,
+        // so the REST projector is untouched.
         controllers::kms::run_kms_projector(
             client.clone(),
             namespace.clone(),
