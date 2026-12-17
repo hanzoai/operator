@@ -303,9 +303,11 @@ fn validate_spec(s: &Spec) -> Result<(), String> {
     }
     if s.secrets_path.len() > MAX_FIELD
         || !literal(&s.secrets_path, true)
-        || s.secrets_path.split('/').any(|seg| seg == "..")
+        || s.secrets_path
+            .split('/')
+            .any(|seg| seg == ".." || seg == ".")
     {
-        return Err("secretsPath too long, not a plain path, or climbs".into());
+        return Err("secretsPath too long, not a plain path, or has a . or .. segment".into());
     }
     if s.managed_secret_name.is_empty() || s.managed_secret_name.len() > MAX_NAME {
         return Err("managedSecretName empty or too long".into());
@@ -321,7 +323,9 @@ fn validate_spec(s: &Spec) -> Result<(), String> {
         return Err("keys empty or too many".into());
     }
     for k in &s.keys {
-        if k.is_empty() || k.len() > MAX_KEY || !literal(k, false) {
+        // A URL resolves `.` and `..` as segments (RFC 3986 5.2.4): `pkg/..`
+        // reads the parent, not a key named `..`.
+        if k.is_empty() || k.len() > MAX_KEY || !literal(k, false) || k == "." || k == ".." {
             return Err("key empty, too long, or not a plain name".into());
         }
     }
@@ -510,12 +514,14 @@ impl Kms {
     }
 }
 
-/// Fetch every key the CR names. Fail-closed: the first error aborts, so a
-/// partial read never becomes a partial Secret.
+/// Fetch every key the CR names, at the normalized path its projection grant
+/// matched (`Projections::allows`), on either transport. Fail-closed: the first
+/// error aborts, so a partial read never becomes a partial Secret.
 async fn fetch(src: &mut dyn Source, s: &Spec) -> Result<BTreeMap<String, String>, String> {
+    let path = norm(&s.secrets_path);
     let mut data = BTreeMap::new();
     for key in &s.keys {
-        let val = src.get(&s.secrets_path, key, &s.env_slug).await?;
+        let val = src.get(&path, key, &s.env_slug).await?;
         validate_secret_value(val.as_bytes())?;
         data.insert(key.clone(), val);
     }
@@ -963,9 +969,35 @@ mod tests {
         let mut climb = base_spec();
         climb.secrets_path = "/pkg/../other".into();
         assert!(validate_spec(&climb).is_err());
+        let mut here = base_spec();
+        here.secrets_path = "/pkg/./htpasswd".into();
+        assert!(validate_spec(&here).is_err());
+        for dots in [".", ".."] {
+            let mut k = base_spec();
+            k.keys = vec![dots.into()];
+            assert!(validate_spec(&k).is_err(), "key {dots}");
+        }
         let mut env = base_spec();
         env.env_slug = "prod&x=1".into();
         assert!(validate_spec(&env).is_err());
+    }
+
+    /// Each transport fetches the path the grant matched, not the CR's spelling.
+    #[tokio::test]
+    async fn the_fetched_path_is_the_one_the_grant_matched() {
+        struct Seen(Vec<String>);
+        #[async_trait::async_trait]
+        impl Source for Seen {
+            async fn get(&mut self, path: &str, _key: &str, _env: &str) -> Result<String, String> {
+                self.0.push(path.to_string());
+                Ok("v".into())
+            }
+        }
+        let mut s = base_spec();
+        s.secrets_path = "//pkg/".into();
+        let mut seen = Seen(Vec::new());
+        fetch(&mut seen, &s).await.unwrap();
+        assert_eq!(seen.0, vec!["/pkg"]);
     }
 
     /// KMS addresses a secret by path and name: `/pkg` + `htpasswd` reads
