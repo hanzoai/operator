@@ -18,6 +18,12 @@
 //! transport is IGNORED, and any fetch error means no Secret write — never a
 //! plaintext default. Reuses the canonical guards in `core::secret` (strict
 //! hijack-protection + control-byte rejection).
+//!
+//! A CR writes one Secret, in its own namespace, of a type a workload reads
+//! (`target`, `secret_type`). The CR's author chooses the Secret's name, type,
+//! labels and literal data, so where it may write cannot be the author's to say
+//! too: creating a KMSSecret is creating a Secret where the CR lives, and
+//! nowhere else.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -137,31 +143,60 @@ fn resync(s: &Spec) -> Duration {
 /// The Secret's type. Empty means Opaque, which is also what the kubelet
 /// assumes — but a pull secret it type-checks and SKIPS without logging, so the
 /// declared value has to reach the object.
-fn secret_type(s: &Spec) -> Option<String> {
-    if s.secret_type.is_empty() || s.secret_type == "Opaque" {
-        None
-    } else {
-        Some(s.secret_type.clone())
+///
+/// Only the types a workload reads. The others are read by the control plane:
+/// a `bootstrap.kubernetes.io/token` in kube-system joins a node, a
+/// `kubernetes.io/service-account-token` is filled with a token by the token
+/// controller.
+fn secret_type(s: &Spec) -> Result<Option<String>, String> {
+    match s.secret_type.as_str() {
+        "" | "Opaque" => Ok(None),
+        "kubernetes.io/dockerconfigjson" | "kubernetes.io/tls" => Ok(Some(s.secret_type.clone())),
+        t => Err(format!(
+            "secretType {t:?}: a KMSSecret writes Opaque, kubernetes.io/dockerconfigjson or kubernetes.io/tls"
+        )),
     }
 }
 
 /// Whether the projected Secret is collected with the CR.
 ///
 /// Orphan is the default: deleting a reference must not pull env out from under
-/// a running pod. An owner reference also cannot cross a namespace, so a
-/// cross-namespace projection is Orphan whatever it asked for — the alternative
-/// is a Secret the garbage collector removes the moment it appears.
-fn owned(s: &Spec, cr_ns: &str, target_ns: &str) -> bool {
-    s.creation_policy == "Owner" && cr_ns == target_ns
+/// a running pod.
+fn owned(s: &Spec) -> bool {
+    s.creation_policy == "Owner"
 }
 
-/// Where the Secret is written: the CR's own namespace unless it names another.
-fn target_namespace(s: &Spec, cr_ns: &str) -> String {
-    if s.secret_namespace.is_empty() {
-        cr_ns.to_string()
-    } else {
-        s.secret_namespace.clone()
+/// Namespaces whose Secrets the control plane reads: a Secret there is a
+/// cluster credential (a bootstrap token joins a node), never an app's env.
+const CONTROL_PLANE: [&str; 3] = ["kube-system", "kube-public", "kube-node-lease"];
+
+/// Where the Secret is written: the CR's own namespace, always.
+///
+/// `secretNamespace` may only restate it, and `allowedNamespaces` must be
+/// empty. Both once let a CR write into another namespace on its own say-so,
+/// and the CR also picks the Secret's name, type, labels and literal data — so
+/// anyone who could create a KMSSecret anywhere could create any Secret
+/// everywhere. The identity that reads KMS is the operator's, not the CR's
+/// namespace's, so a CR loses nothing by living beside its Secret.
+fn target(s: &Spec, cr_ns: &str) -> Result<String, String> {
+    if !s.secret_namespace.is_empty() && s.secret_namespace != cr_ns {
+        return Err(format!(
+            "secretNamespace {}: a KMSSecret writes only its own namespace, {cr_ns}; create it in {}",
+            s.secret_namespace, s.secret_namespace
+        ));
     }
+    if !s.allowed_namespaces.is_empty() {
+        return Err(format!(
+            "allowedNamespaces {:?}: a KMSSecret writes only its own namespace, {cr_ns}",
+            s.allowed_namespaces
+        ));
+    }
+    if cr_ns.is_empty() || CONTROL_PLANE.contains(&cr_ns) {
+        return Err(format!(
+            "namespace {cr_ns:?}: no KMSSecret writes a control-plane namespace"
+        ));
+    }
+    Ok(cr_ns.to_string())
 }
 
 /// Apply the rename map: Secret key <- KMS key. A rename naming a key that was
@@ -275,6 +310,7 @@ fn validate_spec(s: &Spec) -> Result<(), String> {
             s.credentials_ref
         ));
     }
+    secret_type(s)?;
     if s.keys.is_empty() || s.keys.len() > MAX_KEYS {
         return Err("keys empty or too many".into());
     }
@@ -284,12 +320,6 @@ fn validate_spec(s: &Spec) -> Result<(), String> {
         }
     }
     Ok(())
-}
-
-/// Namespace allow-list: target must be the CR's own namespace, or explicitly
-/// allow-listed. No cross-namespace by default.
-fn namespace_allowed(s: &Spec, cr_ns: &str, target_ns: &str) -> bool {
-    target_ns == cr_ns || s.allowed_namespaces.iter().any(|n| n == target_ns)
 }
 
 /// Where one key's bytes come from. The projection reads through this and
@@ -522,11 +552,8 @@ async fn reconcile(obj: Arc<DynamicObject>, ctx: Arc<Ctx>) -> Result<Action, Rec
     };
     validate_spec(&spec)?;
 
-    // The managed Secret lives in the CR's namespace.
-    let target_ns = target_namespace(&spec, &cr_ns);
-    if !namespace_allowed(&spec, &cr_ns, &target_ns) {
-        return Err(format!("namespace {target_ns} not allowed").into());
-    }
+    // The managed Secret lives in the CR's namespace, and only there.
+    let target_ns = target(&spec, &cr_ns)?;
 
     let mut src: Box<dyn Source + '_> = match kind {
         Transport::Iam => Box::new(ctx.kms.as_ref()),
@@ -582,14 +609,14 @@ async fn reconcile(obj: Arc<DynamicObject>, ctx: Arc<Ctx>) -> Result<Action, Rec
             name: Some(spec.managed_secret_name.clone()),
             namespace: Some(target_ns.clone()),
             labels: Some(labels),
-            owner_references: if owned(&spec, &cr_ns, &target_ns) {
+            owner_references: if owned(&spec) {
                 Some(vec![owner])
             } else {
                 None
             },
             ..Default::default()
         },
-        type_: secret_type(&spec),
+        type_: secret_type(&spec)?,
         string_data: Some(data),
         ..Default::default()
     };
@@ -781,19 +808,66 @@ mod tests {
         assert_eq!(route("", "htpasswd"), "htpasswd");
     }
 
+    /// The Secret lands in the CR's namespace; `secretNamespace` may restate it.
     #[test]
-    fn namespace_same_ns_allowed_by_default() {
-        let s = base_spec();
-        assert!(namespace_allowed(&s, "hanzo", "hanzo"));
-        assert!(!namespace_allowed(&s, "hanzo", "kube-system"));
+    fn the_secret_lands_in_the_crs_namespace() {
+        let mut s = base_spec();
+        assert_eq!(target(&s, "hanzo").as_deref(), Ok("hanzo"));
+        s.secret_namespace = "hanzo".into();
+        assert_eq!(target(&s, "hanzo").as_deref(), Ok("hanzo"));
     }
 
+    /// A CR cannot send its Secret elsewhere, whatever it names: the CR also
+    /// picks the Secret's name, type, labels and data, so a cross-namespace
+    /// write on the CR's say-so is any Secret anywhere.
     #[test]
-    fn namespace_allow_list_honored() {
+    fn a_cr_cannot_name_another_namespace() {
         let mut s = base_spec();
-        s.allowed_namespaces = vec!["lux".into()];
-        assert!(namespace_allowed(&s, "hanzo", "lux"));
-        assert!(!namespace_allowed(&s, "hanzo", "zoo"));
+        s.secret_namespace = "kube-system".into();
+        let err = target(&s, "tenant-a").expect_err("refused");
+        assert!(err.contains("own namespace"), "{err}");
+        let mut a = base_spec();
+        a.allowed_namespaces = vec!["hanzo-cd".into()];
+        assert!(target(&a, "tenant-a").is_err());
+        a.secret_namespace = "hanzo-cd".into();
+        assert!(target(&a, "tenant-a").is_err());
+        let mut own = base_spec();
+        own.allowed_namespaces = vec!["tenant-a".into()];
+        assert!(
+            target(&own, "tenant-a").is_err(),
+            "allowedNamespaces must be empty"
+        );
+    }
+
+    /// The control plane's namespaces hold cluster credentials, never app env.
+    #[test]
+    fn no_cr_writes_a_control_plane_namespace() {
+        for ns in ["kube-system", "kube-public", "kube-node-lease", ""] {
+            assert!(target(&base_spec(), ns).is_err(), "{ns:?}");
+        }
+    }
+
+    /// Only the types a workload reads: a bootstrap token or a service-account
+    /// token is read by the control plane.
+    #[test]
+    fn only_workload_secret_types_are_written() {
+        for t in [
+            "bootstrap.kubernetes.io/token",
+            "kubernetes.io/service-account-token",
+            "kubernetes.io/basic-auth",
+            "kubernetes.io/ssh-auth",
+            "kubernetes.io/dockercfg",
+            "x",
+        ] {
+            let mut s = base_spec();
+            s.secret_type = t.into();
+            assert!(validate_spec(&s).is_err(), "{t}");
+        }
+        for t in ["", "Opaque", "kubernetes.io/dockerconfigjson", "kubernetes.io/tls"] {
+            let mut s = base_spec();
+            s.secret_type = t.into();
+            assert!(validate_spec(&s).is_ok(), "{t}");
+        }
     }
 }
 
@@ -820,38 +894,31 @@ mod projection_tests {
     /// Opaque stays absent because that is already the default.
     #[test]
     fn a_declared_secret_type_reaches_the_object() {
-        assert_eq!(secret_type(&spec()), None);
+        assert_eq!(secret_type(&spec()), Ok(None));
         let mut s = spec();
         s.secret_type = "Opaque".into();
-        assert_eq!(secret_type(&s), None, "Opaque is the default, not a value to set");
+        assert_eq!(
+            secret_type(&s),
+            Ok(None),
+            "Opaque is the default, not a value to set"
+        );
         s.secret_type = "kubernetes.io/dockerconfigjson".into();
-        assert_eq!(secret_type(&s).as_deref(), Some("kubernetes.io/dockerconfigjson"));
-    }
-
-    /// Orphan is the default because deleting a reference must not pull env out
-    /// from under a running pod. An owner reference cannot cross a namespace
-    /// either, so a cross-namespace projection is Orphan whatever it asked for —
-    /// the alternative is a Secret collected the moment it appears.
-    #[test]
-    fn ownership_defaults_to_orphan_and_never_crosses_a_namespace() {
-        assert!(!owned(&spec(), "hanzo", "hanzo"), "unset means Orphan");
-        let mut s = spec();
-        s.creation_policy = "Orphan".into();
-        assert!(!owned(&s, "hanzo", "hanzo"));
-        s.creation_policy = "Owner".into();
-        assert!(owned(&s, "hanzo", "hanzo"));
-        assert!(
-            !owned(&s, "hanzo", "other"),
-            "Owner across namespaces would be collected immediately"
+        assert_eq!(
+            secret_type(&s),
+            Ok(Some("kubernetes.io/dockerconfigjson".into()))
         );
     }
 
+    /// Orphan is the default because deleting a reference must not pull env out
+    /// from under a running pod.
     #[test]
-    fn the_secret_lands_where_the_cr_says() {
-        assert_eq!(target_namespace(&spec(), "hanzo"), "hanzo");
+    fn ownership_defaults_to_orphan() {
+        assert!(!owned(&spec()), "unset means Orphan");
         let mut s = spec();
-        s.secret_namespace = "hanzo-build".into();
-        assert_eq!(target_namespace(&s, "hanzo"), "hanzo-build");
+        s.creation_policy = "Orphan".into();
+        assert!(!owned(&s));
+        s.creation_policy = "Owner".into();
+        assert!(owned(&s));
     }
 
     /// KMS names a value one thing and the consumer reads another. Renaming is

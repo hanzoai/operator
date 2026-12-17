@@ -1010,13 +1010,15 @@ pub struct KMSSecretSpec {
     /// The k8s Secret to write.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub managed_secret_name: String,
-    /// Namespaces the Secret may be projected into besides the CR's own.
+    /// Must be empty: the projector writes only the CR's own namespace, and
+    /// refuses a CR that names any other (controllers::kms `target`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub allowed_namespaces: Vec<String>,
     /// Restricts this CR to one cluster when several watch the same KMS.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub cluster_name: String,
-    /// The Secret's `type`. Empty means `Opaque`.
+    /// The Secret's `type`: empty or `Opaque`, `kubernetes.io/dockerconfigjson`
+    /// or `kubernetes.io/tls`. The projector refuses any other.
     ///
     /// It has to be declared because the kubelet TYPE-CHECKS a pull secret: it
     /// skips an Opaque one without logging a word, which reads back as a bad
@@ -1032,12 +1034,9 @@ pub struct KMSSecretSpec {
     /// one.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub creation_policy: String,
-    /// Project into this namespace instead of the CR's own.
-    ///
-    /// For a namespace isolated on purpose, which therefore holds no KMS
-    /// identity of its own: the CR lives with its credential and writes the
-    /// result across. Requires `Orphan` — an owner reference cannot cross a
-    /// namespace, so an owned Secret there would be collected immediately.
+    /// The CR's own namespace, or empty. The projector refuses any other: the
+    /// CR picks the Secret's name, type, labels and data, so a write elsewhere
+    /// on its say-so would be any Secret anywhere (controllers::kms `target`).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub secret_namespace: String,
     /// Rename on the way out: Secret key ← KMS key.
