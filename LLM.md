@@ -1124,7 +1124,22 @@ the operator's identity, not the CR namespace's, so nothing needs a CR in one
 namespace writing another. The two fields stay in the CRD because
 crd-contract.json is shared with the other operator.
 
-Still open: the CR also names the KMS path, and the projector reads it as its
-own identity, so kmssecrets create in a namespace reads any path that identity
-holds into that namespace. Scoping it needs a namespace→path map in operator
-config or a KMS identity per namespace.
+## KMSSecret projector: a CR reads only what its namespace is granted
+
+The projector reads KMS as one identity, whose cloud grants are the union of
+every namespace's reads. `Projections` (the file at `KMS_PROJECTIONS`, default
+`/etc/operator/kms/projections.yaml`, mounted from the universe's
+`kms-projections` ConfigMap) lists per namespace the exact `(path, env, keys)`
+it may project; a CR naming anything else is refused, and a missing or
+unparseable document refuses every CR. The zap peer and node are the
+operator's (`KMS_ZAP_ADDR`, `KMS_ZAP_NODE`; zap is off without an address); a
+CR may only restate `zapAddr` and `clusterName`.
+
+One KMSSecret holds a Secret: the projector stamps `<group>/holder:
+<name>/<uid>` and refuses another CR naming that Secret while the holder lives
+(same uid); a Secret whose holder is gone is taken over.
+
+End state: a KMS identity per namespace (IAM's workload grant for a fixed
+account there, and cloud's grants per holder), so cloud refuses the read and
+the operator stops being the one identity that can read every namespace's
+secrets.
