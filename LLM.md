@@ -1110,3 +1110,21 @@ Two follow-ons this does not touch:
   decrypts unconditionally whenever identities are set. Restore onto an EMPTY
   PVC still fails on `age decrypt: unexpected intro "LTX1"`. Correct YAML does
   not fix that; it is a `hanzoai/replicate` change or a bucket cleanup.
+
+## KMSSecret projector: a CR writes only its own namespace
+
+`controllers::kms` `target` refuses a KMSSecret whose `secretNamespace` names
+another namespace, whose `allowedNamespaces` is not empty, or that lives in
+kube-system, kube-public or kube-node-lease; `secret_type` refuses any type but
+Opaque, `kubernetes.io/dockerconfigjson` and `kubernetes.io/tls`. The CR picks
+the Secret's name, type, labels and literal data, so a target it could name
+made kmssecrets create anywhere into any Secret everywhere (a
+`bootstrap.kubernetes.io/token` in kube-system joins a node). The KMS read is
+the operator's identity, not the CR namespace's, so nothing needs a CR in one
+namespace writing another. The two fields stay in the CRD because
+crd-contract.json is shared with the other operator.
+
+Still open: the CR also names the KMS path, and the projector reads it as its
+own identity, so kmssecrets create in a namespace reads any path that identity
+holds into that namespace. Scoping it needs a namespace→path map in operator
+config or a KMS identity per namespace.
