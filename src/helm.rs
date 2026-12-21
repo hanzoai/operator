@@ -126,8 +126,7 @@ pub fn classify_chart(chart: &str, base_dir: Option<&Path>) -> Result<ChartSourc
     if trimmed.is_empty() {
         return Err(OperatorError::Config("HelmRelease.spec.chart must not be empty".into()));
     }
-    if trimmed.starts_with("oci://") {
-        let rest = &trimmed["oci://".len()..];
+    if let Some(rest) = trimmed.strip_prefix("oci://") {
         if rest.is_empty() || !rest.contains('/') {
             return Err(OperatorError::Config(format!(
                 "invalid OCI chart reference: {trimmed}"

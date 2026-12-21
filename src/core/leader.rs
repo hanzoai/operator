@@ -396,7 +396,7 @@ impl LeaderElection {
                 }
             }
             Err(kube::Error::Api(err)) if err.code == 404 => {
-                let initial_epoch = self.fencing_epoch.load(Ordering::Acquire).max(0) + 1;
+                let initial_epoch = self.fencing_epoch.load(Ordering::Acquire) + 1;
                 let mut annotations = std::collections::BTreeMap::new();
                 annotations.insert(HA_EPOCH_ANNOTATION.to_string(), initial_epoch.to_string());
                 let lease = Lease {
